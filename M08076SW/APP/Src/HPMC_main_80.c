@@ -2,6 +2,10 @@
 #include "HPMC_Settings.h"
 #include "HPMC_algo_includes.h"
 #include "AppInc.h"
+#if M1_REGEN_BENCH
+#include "regen_reference.h"
+extern volatile uint32_t regen_rx;
+#endif
 
 #include "TLF35584.h"
 #include "CLAShared.h"
@@ -470,8 +474,10 @@ void main(void)
 
         if (throttle_type == HOST_CAN_THROTTLE)
         {
+#if !M1_REGEN_BENCH
             CANAControlCmdGet();
             CANAPidMsgGet();
+#endif
         }
         else if (throttle_type == RE38_THROTTLE)
         {
@@ -599,12 +605,123 @@ void EnableAppInterrupts(void)
 // ****************************************************************************
 // ****************************************************************************
 
+#if M1_REGEN_BENCH
+#if M1_REGEN_VOLTAGE_LOOP
+/* Incremental PI uses last tick's post-limit current reference for tracking.
+ * Positive magnitude requests generation. Reset on every disabled path. */
+static float regen_reference_v;
+static float regen_previous_error_v;
+static float Regen_VoltageTarget(float limit_pu, float measured_v)
+{
+    const float dt = 0.001f / ISR_FREQUENCY;
+    float error_v;
+    float magnitude;
+    float step_v = REGEN_V_SLEW_V_S * dt;
+    if (regen_reference_v == 0.0f)
+        regen_reference_v = measured_v;
+    if (regen_reference_v < REGEN_TARGET_V - step_v)
+        regen_reference_v += step_v;
+    else if (regen_reference_v > REGEN_TARGET_V + step_v)
+        regen_reference_v -= step_v;
+    else
+        regen_reference_v = REGEN_TARGET_V;
+
+    error_v = regen_reference_v - measured_v;
+    magnitude = (M1_Algo_control_start ? -M1_pid_CurrLp_iq.Ref : 0.0f)
+              + REGEN_V_KP_PU_V * (error_v - regen_previous_error_v)
+              + REGEN_V_KI_PU_V_S * dt * error_v;
+    regen_previous_error_v = error_v;
+    if (magnitude > limit_pu)
+        magnitude = limit_pu;
+    return magnitude > 0.0f ? -magnitude : 0.0f;
+}
+#endif
+
+static void Regen_ApplyInIsr(void)
+{
+    static uint16_t last_seq, age, armed;
+    static float iq;
+    uint32_t frame = regen_rx;
+    uint16_t seq = (uint16_t)(frame >> 24);
+    uint16_t request = (uint16_t)((frame >> 16) & 0xffu);
+    float sink_a = (float)(frame & 0xffffUL) * 0.1f;
+    float target = 0.0f;
+
+    if (seq != last_seq)
+    {
+        age = 0u;
+        last_seq = seq;
+        if (request == REGEN_DISARM)
+            armed = 1u;
+    }
+    else if (age < 65535u)
+        age++;
+
+    if (age >= REGEN_TIMEOUT_TICKS || request == REGEN_INVALID ||
+        FaultProtect_IsTripped() || DTC_code2 || DTC_code3 || fault_dc_15v_lost ||
+        (M1_SVPWM_Updating && TripZone_flag) || Cla_AD2SB_Fault != 0u ||
+        CAN_BOOTLOADER_STOPMOTOR_FLAG || M1_RestartTicker ||
+        angle_channel != SPIB_channel)
+        armed = 0u;
+
+    if (armed && request <= 100u)
+    {
+        if (
+#if M1_REGEN_VOLTAGE_LOOP
+            REGEN_TARGET_V > FAULT_UNDERVOLTAGE_TRIP_VOLTAGE &&
+            REGEN_TARGET_V < REGEN_DERATE_V && REGEN_V_SLEW_V_S > 0.0f &&
+            REGEN_V_KP_PU_V > 0.0f && REGEN_V_KI_PU_V_S > 0.0f &&
+#endif
+            M1_speed_resolver > 0.0f && REGEN_STOP_V < FAULT_OVERVOLTAGE_TRIP_VOLTAGE &&
+            REGEN_IQ_STEP_PU > 0.0f && REGEN_IQ_STEP_PU <= REGEN_IQ_LIMIT_PU &&
+            M1_real_voltage >= FAULT_UNDERVOLTAGE_TRIP_VOLTAGE &&
+            sink_a * M1_real_voltage < REGEN_SINK_LIMIT_W)
+        {
+            /* Evaluate the allowed envelope even for a zero demand. */
+            target = Regen_IqTarget(M1_speed_resolver, REGEN_MIN_RPM, REGEN_MAX_RPM,
+                         REGEN_IQ_LIMIT_PU, REGEN_IQ_LIMIT_PU, M1_real_voltage,
+                         REGEN_DERATE_V, REGEN_STOP_V, sink_a, REGEN_SINK_LIMIT_A);
+        }
+        if (target < 0.0f)
+        {
+            target *= (float)request * 0.01f;
+#if M1_REGEN_VOLTAGE_LOOP
+            target = Regen_VoltageTarget(-target, M1_real_voltage);
+            iq = M1_Algo_control_start ? M1_pid_CurrLp_iq.Ref : 0.0f;
+#endif
+            iq -= REGEN_IQ_STEP_PU;
+            if (iq < target)
+                iq = target;
+            M1_IdRef = 0.0f;
+            M1_IqRef = iq;
+            M1_Control_Mode = M1_MODE_TORQUE;
+            M1_Algo_control_start = 1u;
+            return;
+        }
+        armed = 0u;
+    }
+#if M1_REGEN_VOLTAGE_LOOP
+    regen_reference_v = 0.0f;
+    regen_previous_error_v = 0.0f;
+#endif
+    iq = 0.0f;
+    M1_IdRef = 0.0f;
+    M1_IqRef = 0.0f;
+    M1_Control_Mode = M1_MODE_STOP;
+    M1_Algo_control_start = 0u;
+}
+#endif
+
 __interrupt void MotorControlISR(void)
 {
+#if M1_REGEN_BENCH
+    static uint16_t pwm_primed;
+#endif
     EINT;
 
     FaultHardware_Update();
 
+#if !M1_REGEN_BENCH
     MotorISR_Throttle_Apply(); // 根据油门类型进行控制模式和给定速度的赋值
 
 #if defined(SMO) && RESOLVER_FAULT_TO_SMO_ENABLE
@@ -619,6 +736,7 @@ __interrupt void MotorControlISR(void)
     }
 #endif
 
+#endif
     if ((M1_Algo_control_start == 0) && (M1_Init == 0))
     {
         M1_AlgoInitStart();
@@ -650,6 +768,9 @@ __interrupt void MotorControlISR(void)
 //        M1_StopMotor(); //执行强制停机动作
     }
 
+#if M1_REGEN_BENCH
+    Regen_ApplyInIsr();
+#endif
     if (CAN_BOOTLOADER_STOPMOTOR_FLAG == 1)
     {
         M1_Algo_control_start = 0;
@@ -937,6 +1058,9 @@ __interrupt void MotorControlISR(void)
             M1_pid_CurrLp_iq.Ref = M1_pid_SpdLp.Out;
         }
 
+#if M1_REGEN_BENCH
+        M1_pid_CurrLp_iq.Ref = M1_IqRef; /* Already slew-limited; release immediately. */
+#endif
         M1_pid_CurrLp_iq.Ref = TemperatureCurrentWeaken_ClampIqReference(M1_pid_CurrLp_iq.Ref); // 过温削减限流
         M1_pid_CurrLp_iq.Ref = BusCurrentLimit_ClampIqReference(M1_pid_CurrLp_iq.Ref);          // 母线电池电流限制
 
@@ -1092,7 +1216,9 @@ __interrupt void MotorControlISR(void)
         SVGENDQ_MACRO(M1_svgen1)
 
         // PWM
+#if !M1_REGEN_BENCH
         if (M1_SVPWM_Updating == 1)
+#endif
         {
             float cmpAValue = (INV_PWM_HALF_TBPRD * M1_svgen1.Ta) + INV_PWM_HALF_TBPRD;
             float cmpBValue = (INV_PWM_HALF_TBPRD * M1_svgen1.Tb) + INV_PWM_HALF_TBPRD;
@@ -1117,6 +1243,17 @@ __interrupt void MotorControlISR(void)
             EPWM_M1_PhaseB_Regs.CMPA.bit.CMPA = (uint16_t)cmpBValue;
             EPWM_M1_PhaseC_Regs.CMPA.bit.CMPA = (uint16_t)cmpCValue;
         }
+#if M1_REGEN_BENCH
+        if (!M1_SVPWM_Updating)
+        {
+            if (pwm_primed)
+            {
+                M1_ClearToStartMotor();
+                M1_SVPWM_Updating = 1u;
+            }
+            pwm_primed = 1u;
+        }
+#else
         else
         {
 //            if (FaultProtect_IsTripped() == 0) /* 锐翔要求油门开启时候无停机故障检测 */
@@ -1128,6 +1265,7 @@ __interrupt void MotorControlISR(void)
             }
         }
 
+#endif
         M1_Init = 0;
 
     } // End if (M1_Algo_control_start == 1)
@@ -1135,6 +1273,9 @@ __interrupt void MotorControlISR(void)
     {
         M1_StopMotor();
 
+#if M1_REGEN_BENCH
+        pwm_primed = 0u;
+#endif
         M1_SVPWM_Updating = 0;
     }
 

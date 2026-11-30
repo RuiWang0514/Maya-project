@@ -46,6 +46,33 @@ unsigned char RxControlCmdDataA[8];
 unsigned char RxPidCmdDataA[8];
 unsigned char re38_can_rx_data[8];
 volatile uint16_t CANA_pid_msg_received = 0;
+#if M1_REGEN_BENCH
+/* Extended 0x10A003, DLC 8, bench build only:
+ * D0:D1 = measured supply sink current in 0.1 A, little endian (source = 0).
+ * D2 = percent of configured Iq limit. D3,D6 = 0. D4 = 11 (torque) or 12 (voltage build). D7 = 1.
+ * D5 = 0 with D2 = 0 to disarm/ack; D5 = 3 means run AND sink ready.
+ * Sender must drop ready on invalid/stale current or missing sink interlock.
+ * Atomic C28x long: sequence, request (% of IQ limit), measured sink deciamps. */
+volatile uint32_t regen_rx = ((uint32_t)REGEN_INVALID << 16);
+static void Regen_PublishFrame(void)
+{
+    const unsigned char *d = RxControlCmdDataA;
+    uint16_t request = REGEN_INVALID;
+    uint32_t sequence = (regen_rx >> 24) + 1UL;
+    if (RxControlCmdMessageA.ui32MsgLen == 8u &&
+        (RxControlCmdMessageA.ui32Flags & (MSG_OBJ_REMOTE_FRAME | MSG_OBJ_DATA_LOST)) == 0u &&
+        RxControlCmdMessageA.ui32MsgID == 0x10A003UL && d[4] == REGEN_CAN_MODE &&
+        d[3] == 0u && d[6] == 0u && d[7] == 1u)
+    {
+        if (d[5] == 0u && d[2] == 0u)
+            request = REGEN_DISARM;
+        else if (d[5] == 3u && d[2] <= 100u)
+            request = d[2];
+    }
+    regen_rx = (sequence << 24) | ((uint32_t)request << 16) |
+               ((uint32_t)d[1] << 8) | d[0];
+}
+#endif
 volatile uint16_t CANA_ctrl_msg_received = 0;
 volatile uint16_t re38_can_rx_msg_received = 0;
 volatile float re38_can_target_rpm = RE38_THROTTLE_IDLE_RPM;
@@ -165,6 +192,9 @@ __interrupt void CANAIntHandler(void)
     {
         CANMessageGet(CANA_BASE, 4, &RxControlCmdMessageA, true);
         CANIntClear(CANA_BASE, 4);
+#if M1_REGEN_BENCH
+        Regen_PublishFrame();
+#endif
         CANA_ctrl_msg_received = 1u;
         g_bErrFlagA = 0;
     }
@@ -380,7 +410,11 @@ void CANA_Ready()
     //
 
     *(unsigned long *)RxControlCmdDataA = 0;
+#if M1_REGEN_BENCH
+    RxControlCmdMessageA.ui32MsgID = 0x10A003;
+#else
     RxControlCmdMessageA.ui32MsgID = 0x10A001;
+#endif
     RxControlCmdMessageA.ui32MsgIDMask = 0;
     RxControlCmdMessageA.ui32Flags = MSG_OBJ_RX_INT_ENABLE;
     RxControlCmdMessageA.ui32MsgLen = sizeof(RxControlCmdDataA);

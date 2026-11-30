@@ -1,6 +1,42 @@
 #ifndef HPMC_SETTINGS_H
 #define HPMC_SETTINGS_H
 
+/* Dedicated forward-regeneration bench build. Supply all limits before use.
+ * Timeout and buildup step are in 20 kHz control ticks. */
+#ifndef M1_REGEN_BENCH
+#define M1_REGEN_BENCH 0
+#endif
+#if M1_REGEN_BENCH
+/* Set to 1 in a bench build for DC-link voltage control with a CR load.
+ * D2 caps generating current; the voltage target is calibrated locally. */
+#ifndef M1_REGEN_VOLTAGE_LOOP
+#define M1_REGEN_VOLTAGE_LOOP 0
+#endif
+#if M1_REGEN_VOLTAGE_LOOP
+#define REGEN_CAN_MODE      12u
+#define REGEN_TARGET_V      0.0f
+#define REGEN_V_SLEW_V_S    0.0f
+#define REGEN_V_KP_PU_V     0.0f
+#define REGEN_V_KI_PU_V_S   0.0f
+#else
+#define REGEN_CAN_MODE      11u
+#endif
+#define REGEN_MIN_RPM       0.0f
+#define REGEN_MAX_RPM       0.0f
+#define REGEN_IQ_LIMIT_PU   0.0f
+#define REGEN_IQ_STEP_PU    0.0f
+#define REGEN_DERATE_V      0.0f
+#define REGEN_STOP_V        0.0f
+#define REGEN_SINK_LIMIT_A  0.0f
+#define REGEN_SINK_LIMIT_W  0.0f
+#define REGEN_TIMEOUT_TICKS 0u
+#if REGEN_TIMEOUT_TICKS > 65535u
+#error REGEN_TIMEOUT_TICKS exceeds control tick counter
+#endif
+#define REGEN_DISARM        254u
+#define REGEN_INVALID       255u
+#endif
+
 /*------------------------------------------------------------------------------
  油门输入源(在 HPMC_main_80.c 中修改 throttle_type)
    HOST_CAN_THROTTLE :上位机 (0x10A001)
