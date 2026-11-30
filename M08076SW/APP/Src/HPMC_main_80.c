@@ -11,6 +11,7 @@
 #pragma CODE_SECTION(M1_AlgoInitStart,"ramfuncs");
 #pragma CODE_SECTION(Current_and_voltage_measurement,"ramfuncs");
 #pragma CODE_SECTION(TemperatureCurrentWeaken_ClampIqReference,"ramfuncs");
+#pragma CODE_SECTION(BusCurrentLimit_ClampIqReference,"ramfuncs");
 #pragma CODE_SECTION(M1_ResolverApplyAlignOffset,"ramfuncs");
 #endif
 
@@ -29,17 +30,18 @@ float Cla_ResolverElecTheta_pu;
 float Cla_ResolverMechTheta_pu;
 #pragma DATA_SECTION(Cla_AD2SB_Fault,"Cla1ToCpuMsgRAM");
 volatile uint16_t Cla_AD2SB_Fault;
+#pragma DATA_SECTION(Cla_ResolverRaw_pu,"Cla1ToCpuMsgRAM");
+uint16_t Cla_ResolverRaw_pu;
 
 /*------------------------------------------------------------------------------
                       电机旋变角度零点offset
 ------------------------------------------------------------------------------*/
-float M1_Align_Angle_Offset_pu = 0.356; /* 对角度；历史：M1.0-2号 0.0493 / M2.1-NO2 0.9132 / M1.0-NO2 0.0493 / M1.0-NO1 0.115 / M2.1-NO1 0.35 / 2.2-NO1 0.4395 / 3.1-NO1 0.10 / M3.1-NO2 0.67 */
+float M1_Align_Angle_Offset_pu = 0.693; /* 对角度: M1.0-NO1 0.115 / M1.0-NO2 0.0493 / M2.1-NO1 0.35 / M2.1-NO2 0.9132 / M2.2-NO1 0.4395 / M3.1-NO1 0.10 / M3.1-NO2 0.67 / M3.3-NO1 0.693*/
 
 /*------------------------------------------------------------------------------
  默认油门源（本文件修改 throttle_type，与 HPMC_Settings.h 说明一致）
-   HOST_CAN_THROTTLE  = 上位机CAN指令
-   RE38_VOLT_THROTTLE = RE38 模拟量
-   RE38_CAN_THROTTLE  = RE38 CAN 转速（客户 RuiXiang，0x18EF0010）
+   HOST_CAN_THROTTLE = 上位机 CAN 指令通道
+   RE38_THROTTLE     = RE38: CAN 与电压都解析，给定默认 CAN 通道，CAN 接收超时下切电压模拟量通道
 ------------------------------------------------------------------------------*/
 ThrottleType_e throttle_type = HOST_CAN_THROTTLE;
 
@@ -100,6 +102,8 @@ float M1_IsrSamplePeriod_s = 0.001/ISR_FREQUENCY;    // Sampling period (sec)
 
 extern float M1_ResolverElecTheta_pu;
 extern float Eangle_resolverC;
+float SMOangle_E1;
+float M1_SMOangle_autoadjust_1 = -0.255;
 
 uint32_t BaseRpm_1;
 
@@ -149,10 +153,12 @@ extern uint16_t CAN_torque_pwm_reset;
 
 uint32_t M1_iq_RampControl = 5;
 
-uint32_t M1_id_RampControl = 5; // dqset
+uint32_t M1_id_RampControl = 1; // dqset：Id 斜坡，1 = 每拍走一步（约 0.61 pu/s）
 
 uint16_t M1_SVPWM_Updating = 0;  /* 0=未写 SVPWM 占空比；1=已清 TZ，ISR 更新 CMPA */
 uint16_t M1_Algo_control_start = 0;
+
+float BusCurrent_Estimate_A = 0.0f;           /* 母线电流估算值(A)*/
 
 int M1_Init = 0;
 volatile uint16_t CAN_Feedback_Spd_RPM = 0u;
@@ -238,10 +244,10 @@ _iq M1_SMOangle_adjust = _IQ(0.0);
 _iq M1_SMOangle_manualadjust = _IQ(0.0);
 _iq M1_SMOangle_autoadjust = _IQ(0.0);
 _iq M1_SMO_F = _IQ(0.95);
-_iq M1_SMO_G = _IQ(0.5);
+_iq M1_SMO_G = _IQ(0.55);
 
 _iq M1_SMOangle_error = _IQ(0.0);
-_iq M1_p1 = _IQ(0.4);
+_iq M1_p1 = _IQ(0.5);
 SMOPOS_027 M1_smo1 = SMOPOS_027_DEFAULTS;
 
 SMOPOS_CONST_027 M1_smo1_const = SMOPOS_CONST_027_DEFAULTS;
@@ -323,8 +329,10 @@ extern void CANBIntHandler();
 static void MotorRestart_ClearFaults(void);
 static void MotorRestart_Sequence_Handle(void);
 static float TemperatureCurrentWeaken_ClampIqReference(float iq_ref);
+static float BusCurrentLimit_ClampIqReference(float iq_ref);
 static void M1_ResolverApplyAlignOffset(void);
 static void M1_ResolverExpectedElectricalAngle(void);
+static void PhaseRmsWindowUpdate(void);
 
 uint16_t i2cb;
 
@@ -335,9 +343,8 @@ extern struct I2CMSG I2cMsgIn1;
 extern struct I2CMSG *CurrentMsgPtr;
 
 float DC_15V = 0.0;
-float elec_cycle = 0.0;
-uint16_t PHASE_RMS_WIN  = 400;   /* 50us*PHASE_RMS_WIN @ 20kHz */
-uint16_t PhaseCurrent_datasend_count=0;
+uint16_t Irms_WindowSamples = 400;   /* 相电流 RMS 统计窗长度，采样点数 @20kHz */
+uint16_t PhaseCurrentSendCounter = 0;   /* CAN 相电流发送分频计数：主循环 10ms × 20 = 200ms */
 
 volatile uint16_t WWD_ticker = 0;
 volatile uint16_t WWD_err_ticker = 0;
@@ -466,12 +473,9 @@ void main(void)
             CANAControlCmdGet();
             CANAPidMsgGet();
         }
-        else if (throttle_type == RE38_CAN_THROTTLE)
+        else if (throttle_type == RE38_THROTTLE)
         {
             RE38_CanThrottle_UpdateFromRx();
-        }
-        else if (throttle_type == RE38_VOLT_THROTTLE)
-        {
             RE38_VoltThrottle_UpdateFromAdc();
         }
 
@@ -485,17 +489,18 @@ void main(void)
 
         DTCSend();
 
+        ResolverRawSend();
+
         PT100send();
 
-        PhaseCurrent_datasend_count++;
-        if(PhaseCurrent_datasend_count>20)
+        PhaseCurrentSendCounter++;
+        if (PhaseCurrentSendCounter > 20)
         {
-           PhaseCurrentRMSSend();
-           PhaseCurrent_datasend_count=0;
+            PhaseCurrentRmsSend();
+            PhaseCurrentSendCounter = 0;
         }
 
-        elec_cycle = 3/M1_speed_resolver;
-        PHASE_RMS_WIN = elec_cycle * ISR_FREQUENCY * 30000;//采30个周期 elec_cycle*20*1000*30
+        PhaseRmsWindowUpdate();
 
         /* 故障重启：HOST_CAN的torque_reset bit 或 RE38油门switch关闭 触发沿检测 */
         MotorRestart_Sequence_Handle();
@@ -628,6 +633,7 @@ __interrupt void MotorControlISR(void)
         SPEED_FR_MACRO_027(M1_speed1)
 
         M1_speed_resolver = M1_speed1.SpeedRpm;
+        FW_Reset();
     }
 
     Current_and_voltage_measurement();
@@ -638,9 +644,10 @@ __interrupt void MotorControlISR(void)
                             (float)M1_speed3.EstimatedSpeedRpm : M1_speed_resolver),
                            DC_15V);
 
-    if (FaultProtect_IsTripped())
+    if (FaultProtect_IsTripped())//检测是否有停机级别故障
     {
-        M1_StopMotor();
+        /* 应锐翔要求禁止飞机MCU自主执行停机动作 */
+//        M1_StopMotor(); //执行强制停机动作
     }
 
     if (CAN_BOOTLOADER_STOPMOTOR_FLAG == 1)
@@ -684,6 +691,9 @@ __interrupt void MotorControlISR(void)
         {
             /* 速度闭环模式：M1_speed_rc1 对 M1_SpeedRef 做 Ramp，输出 SetpointValue → 速环 Ref */
             M1_speed_rc1.TargetValue = M1_SpeedRef;
+            M1_id_rc1.TargetValue = M1_IdRef; // dqset
+            M1_id_rc1.RampStep = M1_RAMP_STEP; // dqset
+            M1_id_rc1.RampDelayMax = M1_id_RampControl; // dqset
 
             if ((throttle_type == HOST_CAN_THROTTLE) && (CAN_RampStep != 0))
             {
@@ -712,8 +722,10 @@ __interrupt void MotorControlISR(void)
         else if (M1_Control_Mode == M1_MODE_RESOLVER_ALIGN)
         {
             M1_iq_rc1.TargetValue = M1_IqRef;
+            M1_iq_rc1.RampStep = M1_RAMP_STEP; // dqset
             M1_iq_rc1.RampDelayMax = M1_iq_RampControl;
             M1_id_rc1.TargetValue = M1_IdRef; // dqset
+            M1_id_rc1.RampStep = M1_RAMP_STEP; // dqset
             M1_id_rc1.RampDelayMax = M1_id_RampControl; // dqset
         }
         else if (M1_Control_Mode == M1_MODE_SENSORLESS_TORQUE)
@@ -827,11 +839,6 @@ __interrupt void MotorControlISR(void)
         if (M1_Control_Mode == M1_MODE_POSITION)
         {
             float dist = Cla_ResolverMechTheta_pu - M1_PosRef;
-//注释的这部分代码功能：用于限制只做逆时针锁电机，不允许顺时针锁电机
-//            if (dist < 0.0f)
-//            {
-//                dist += 1.0f;   /* [0, 1)，逆时针剩余角 */
-//            }
             M1_pid_PosLp.Ref = dist;
             M1_pid_PosLp.Fdb = 0.0f;
 
@@ -871,9 +878,9 @@ __interrupt void MotorControlISR(void)
                 {
                     M1_SMOangle_autoadjust = 0.0 - _IQmpy(M1_p1, M1_speed3.EstimatedSpeed);
                 }
-                else if (M1_speed3.EstimatedSpeed > 0.4 && M1_speed3.EstimatedSpeed < 0.99)
+                else if (M1_speed3.EstimatedSpeed > 0.6 && M1_speed3.EstimatedSpeed < 0.99)
                 {
-                    M1_SMOangle_autoadjust = -0.22;
+                    M1_SMOangle_autoadjust = M1_SMOangle_autoadjust_1;
                 }
                 else
                 {
@@ -896,7 +903,7 @@ __interrupt void MotorControlISR(void)
             M1_SpeedLoopCount++;
         }
 
-        if (M1_Control_Mode == M1_MODE_STOP || M1_Control_Mode == M1_MODE_OPENLOOP_DRAG || M1_Control_Mode == M1_MODE_TORQUE || M1_Control_Mode == M1_MODE_OPENLOOP_IQ || M1_Control_Mode == M1_MODE_SENSORLESS_TORQUE)
+        if (M1_Control_Mode == M1_MODE_STOP || M1_Control_Mode == M1_MODE_OPENLOOP_DRAG || M1_Control_Mode == M1_MODE_TORQUE || M1_Control_Mode == M1_MODE_OPENLOOP_IQ || M1_Control_Mode == M1_MODE_SENSORLESS_TORQUE || M1_Control_Mode == M1_MODE_RESOLVER_ALIGN)
         {
             M1_pid_SpdLp.Ui = 0;
         }
@@ -931,31 +938,61 @@ __interrupt void MotorControlISR(void)
         }
 
         M1_pid_CurrLp_iq.Ref = TemperatureCurrentWeaken_ClampIqReference(M1_pid_CurrLp_iq.Ref); // 过温削减限流
+        M1_pid_CurrLp_iq.Ref = BusCurrentLimit_ClampIqReference(M1_pid_CurrLp_iq.Ref);          // 母线电池电流限制
+
+        /* 闭环弱磁：仅有感转速环且开关打开时接管 Id/Iq；无感只走手动 Idref */
+        if ((M1_fw_enable != 0u) && (M1_Control_Mode == M1_MODE_SPEED))
+        {
+            FW_UpdateCurrentReference(M1_pid_CurrLp_iq.Ref,
+                                      M1_speed1.SpeedRpm,
+                                      M1_real_voltage,
+                                      M1_pid_CurrLp_id.Out,
+                                      M1_pid_CurrLp_iq.Out);
+            M1_pid_CurrLp_id.Ref = M1_fw_out.id_reference_pu;
+            M1_pid_CurrLp_iq.Ref = M1_fw_out.iq_reference_pu;
+
+            if (M1_fw_params.speed_aw_gain_per_s > 0.0f)
+            {
+                M1_pid_SpdLp.Ui = FW_BackCalculateIntegrator(
+                    M1_pid_SpdLp.Ui,
+                    M1_fw_out.speed_pi_saturation_error_pu,
+                    M1_fw_params.speed_aw_gain_per_s,
+                    M1_fw_params.control_period_s,
+                    M1_pid_SpdLp.OutMin,
+                    M1_pid_SpdLp.OutMax);
+            }
+        }
+        else
+        {
+            FW_Reset();
+            FW_ObserveVoltageMagnitude(M1_pid_CurrLp_id.Out,
+                                       M1_pid_CurrLp_iq.Out);
+
+            if (M1_Control_Mode == M1_MODE_STOP)
+            {
+                M1_pid_CurrLp_id.Ref = M1_IdRef;
+            }
+            else if (M1_Control_Mode == M1_MODE_OPENLOOP_DRAG || M1_Control_Mode == M1_MODE_RESOLVER_ALIGN || M1_Control_Mode == M1_MODE_SPEED || M1_Control_Mode == M1_MODE_SENSORLESS_SPEED || M1_Control_Mode == M1_MODE_POSITION)
+            {
+                M1_pid_CurrLp_id.Ref = M1_id_rc1.SetpointValue; // dqset
+            }
+            else if (M1_Control_Mode == M1_MODE_TORQUE)
+            {
+                M1_pid_CurrLp_id.Ref = M1_IdRef;
+            }
+            else if (M1_Control_Mode == M1_MODE_POSITION_LOCK)
+            {
+                M1_pid_CurrLp_id.Ref = M1_IdRef_lock;
+            }
+            else
+            {
+                M1_pid_CurrLp_id.Ref = 0;
+            }
+        }
 
         M1_pid_CurrLp_iq.Fdb = M1_park1.Qs;
         PID_MACRO_027(M1_pid_CurrLp_iq)
 
-        // PID Id
-        if (M1_Control_Mode == M1_MODE_STOP)
-        {
-            M1_pid_CurrLp_id.Ref = M1_IdRef;
-        }
-        else if (M1_Control_Mode == M1_MODE_OPENLOOP_DRAG || M1_Control_Mode == M1_MODE_RESOLVER_ALIGN || M1_Control_Mode == M1_MODE_POSITION)
-        {
-            M1_pid_CurrLp_id.Ref = M1_id_rc1.SetpointValue; // dqset
-        }
-        else if (M1_Control_Mode == M1_MODE_TORQUE)
-        {
-            M1_pid_CurrLp_id.Ref = M1_IdRef;
-        }
-        else if (M1_Control_Mode == M1_MODE_POSITION_LOCK)
-        {
-            M1_pid_CurrLp_id.Ref = M1_IdRef_lock;
-        }
-        else
-        {
-            M1_pid_CurrLp_id.Ref = 0;
-        }
         M1_pid_CurrLp_id.Fdb = M1_park1.Ds;
         PID_MACRO_027(M1_pid_CurrLp_id)
 
@@ -966,6 +1003,30 @@ __interrupt void MotorControlISR(void)
 
             M1_ipark1.Ds = M1_Ud;
             M1_ipark1.Qs = M1_Uq;
+        }
+        else if ((M1_fw_enable != 0u) && (M1_Control_Mode == M1_MODE_SPEED))
+        {
+            FW_LimitVoltageVector(M1_pid_CurrLp_id.Out, M1_pid_CurrLp_iq.Out);
+            M1_ipark1.Ds = M1_fw_vlim.vd_applied_pu;
+            M1_ipark1.Qs = M1_fw_vlim.vq_applied_pu;
+
+            if (M1_fw_params.current_aw_gain_per_s > 0.0f)
+            {
+                M1_pid_CurrLp_id.Ui = FW_BackCalculateIntegrator(
+                    M1_pid_CurrLp_id.Ui,
+                    M1_fw_vlim.vd_saturation_error_pu,
+                    M1_fw_params.current_aw_gain_per_s,
+                    M1_fw_params.control_period_s,
+                    M1_pid_CurrLp_id.OutMin,
+                    M1_pid_CurrLp_id.OutMax);
+                M1_pid_CurrLp_iq.Ui = FW_BackCalculateIntegrator(
+                    M1_pid_CurrLp_iq.Ui,
+                    M1_fw_vlim.vq_saturation_error_pu,
+                    M1_fw_params.current_aw_gain_per_s,
+                    M1_fw_params.control_period_s,
+                    M1_pid_CurrLp_iq.OutMin,
+                    M1_pid_CurrLp_iq.OutMax);
+            }
         }
         else
         {
@@ -1015,6 +1076,10 @@ __interrupt void MotorControlISR(void)
         else if (M1_SMOangle1 < _IQ(0.0)) M1_SMOangle2 = M1_SMOangle1 + _IQ(1.0);
         else M1_SMOangle2 = M1_SMOangle1;
 
+        SMOangle_E1 = M1_ResolverElecTheta_pu - M1_SMOangle2;
+        if (SMOangle_E1 > 0.5f)  SMOangle_E1 -= 1.0f;
+        if (SMOangle_E1 < -0.5f) SMOangle_E1 += 1.0f;
+
         // SPEED_EST
         M1_speed3.EstimatedTheta = M1_SMOangle2;
         SE_MACRO_027(M1_speed3)
@@ -1054,7 +1119,7 @@ __interrupt void MotorControlISR(void)
         }
         else
         {
-            if (FaultProtect_IsTripped() == 0)
+//            if (FaultProtect_IsTripped() == 0) /* 锐翔要求油门开启时候无停机故障检测 */
             {
                 M1_pid_CurrLp_iq.Ui = 0;
                 M1_pid_CurrLp_id.Ui = 0;
@@ -1203,6 +1268,7 @@ void Parameter_Init(void)
 
     /* 加载 Low/High 默认端点到增益插值模块 */
     PidGainSchedule_Init();
+    FW_Init();
 
 }
 
@@ -1290,6 +1356,8 @@ void M1_AlgoInitStart(void)
     M1_speed3.EstimatedTheta = 0;
     lock_flag = 0;
 
+    FW_Reset();
+
     M1_Init = 1;
 }
 
@@ -1369,41 +1437,70 @@ void RE38_VoltThrottle_UpdateFromAdc(void)
 }
 
 
-static float ia2_sum, ib2_sum, ic2_sum;
-static uint16_t rms_n;
-float Irms_a, Irms_b, Irms_c, Irms_average;   /* 安培，给 CCS / CAN 看 */
+/*------------------------------------------------------------------------------
+ PhaseRmsWindowUpdate
+ 按转速刷新相电流 RMS 统计窗：取 30 个电周期的采样点数。
+ 1 电周期 = 60/(rpm × 极对数) = 3/rpm 秒（40 极即 20 对极），20kHz 下采样数 = 1800000/rpm。
+ 转速为 0 时保持上一次的窗口，避免除零。
+------------------------------------------------------------------------------*/
+static void PhaseRmsWindowUpdate(void)
+{
+    float samples;
+
+    if (M1_speed_resolver <= 0.0f)
+    {
+        return;
+    }
+
+    samples = 1800000.0f / M1_speed_resolver;
+
+    if (samples < 20.0f)         /* 下限 1ms @20kHz */
+    {
+        samples = 20.0f;
+    }
+    else if (samples > 30000.0f) /* 上限 1.5s，防止 uint16_t 溢出 */
+    {
+        samples = 30000.0f;
+    }
+
+    Irms_WindowSamples = (uint16_t)samples;
+}
+
+/* 相电流 RMS 统计：累加各相电流的 pu 平方，窗口满后开方乘 BASE_CURRENT 换成安培 */
+static float Irms_a_SquareSum = 0.0f, Irms_b_SquareSum = 0.0f, Irms_c_SquareSum = 0.0f;
+static uint16_t Irms_SampleCount = 0;
+float Irms_a = 0.0f, Irms_b = 0.0f, Irms_c = 0.0f, Irms_average = 0.0f;   /* 安培，给 CCS / CAN 看 */
 void Current_and_voltage_measurement(void)
 {
     float ia_raw, ib_raw, ic_raw = 0;
 
-    analog1 = AdcdResultRegs.ADCRESULT3 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdcdResultRegs.ADCRESULT3*3.3*ADC_PU_SCALE_FACTOR/1.6*2.5; */
-    analog2 = AdcdResultRegs.ADCRESULT0 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdcdResultRegs.ADCRESULT0*3.3*ADC_PU_SCALE_FACTOR/1.6*2.5; */
-    analog3 = AdccResultRegs.ADCRESULT2 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdccResultRegs.ADCRESULT2*3.3*ADC_PU_SCALE_FACTOR/1.6*2.5; */
-    DC_15V = AdcdResultRegs.ADCRESULT2 * ADC_PU_SCALE_FACTOR * 36.3f; /* = AdcdResultRegs.ADCRESULT2*3.3*ADC_PU_SCALE_FACTOR*11.0 */
+    analog1 = AdcdResultRegs.ADCRESULT3 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdcdResultRegs.ADCRESULT3 * 3.3 * ADC_PU_SCALE_FACTOR / 1.6 * 2.5; */
+    analog2 = AdcdResultRegs.ADCRESULT0 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdcdResultRegs.ADCRESULT0 * 3.3 * ADC_PU_SCALE_FACTOR / 1.6 * 2.5; */
+    analog3 = AdccResultRegs.ADCRESULT2 * ADC_PU_SCALE_FACTOR * 5.15625f; /* = AdccResultRegs.ADCRESULT2 * 3.3 * ADC_PU_SCALE_FACTOR / 1.6 * 2.5; */
+    DC_15V = AdcdResultRegs.ADCRESULT2 * ADC_PU_SCALE_FACTOR * 36.3f; /* = AdcdResultRegs.ADCRESULT2 * 3.3 * ADC_PU_SCALE_FACTOR * 11.0 */
 
-    ia_raw = (offset_M1_PhaseA - (((float)Cur_M1_PhaseA_Raw)*ADC_PU_SCALE_FACTOR))*Cur_ADC_PU_SCALE_FACTOR*adc_calib;
-    ib_raw = (offset_M1_PhaseB - (((float)Cur_M1_PhaseB_Raw)*ADC_PU_SCALE_FACTOR))*Cur_ADC_PU_SCALE_FACTOR*adc_calib;
-    ic_raw = (offset_M1_PhaseC - (((float)Cur_M1_PhaseC_Raw)*ADC_PU_SCALE_FACTOR))*Cur_ADC_PU_SCALE_FACTOR*adc_calib;
+    ia_raw = (offset_M1_PhaseA - (((float)Cur_M1_PhaseA_Raw) * ADC_PU_SCALE_FACTOR)) * Cur_ADC_PU_SCALE_FACTOR * adc_calib;
+    ib_raw = (offset_M1_PhaseB - (((float)Cur_M1_PhaseB_Raw) * ADC_PU_SCALE_FACTOR)) * Cur_ADC_PU_SCALE_FACTOR * adc_calib;
+    ic_raw = (offset_M1_PhaseC - (((float)Cur_M1_PhaseC_Raw) * ADC_PU_SCALE_FACTOR)) * Cur_ADC_PU_SCALE_FACTOR * adc_calib;
 
-    /* 重建 As/Bs/Cs 之前： */
-    ia2_sum += ia_raw * ia_raw;
-    ib2_sum += ib_raw * ib_raw;
-    ic2_sum += ic_raw * ic_raw;
-    if(PHASE_RMS_WIN<20)
+    /* 累加各相电流的 pu 平方，窗口满后开方并乘 BASE_CURRENT 换成安培 */
+    Irms_a_SquareSum += ia_raw * ia_raw;
+    Irms_b_SquareSum += ib_raw * ib_raw;
+    Irms_c_SquareSum += ic_raw * ic_raw;
+
+    if (++Irms_SampleCount >= Irms_WindowSamples)
     {
-        PHASE_RMS_WIN=20;//1ms
-    }
+        float inv = 1.0f / (float)Irms_SampleCount;
 
-    if (++rms_n >= PHASE_RMS_WIN)
-    {
-        float inv = 1.0f / (float)rms_n;
+        Irms_a = sqrtf(Irms_a_SquareSum * inv) * (float)BASE_CURRENT;
+        Irms_b = sqrtf(Irms_b_SquareSum * inv) * (float)BASE_CURRENT;
+        Irms_c = sqrtf(Irms_c_SquareSum * inv) * (float)BASE_CURRENT;
+        Irms_average = (Irms_a + Irms_b + Irms_c) * (1.0f / 3.0f);
 
-        Irms_a = sqrtf(ia2_sum * inv) * (float)BASE_CURRENT;
-        Irms_b = sqrtf(ib2_sum * inv) * (float)BASE_CURRENT;
-        Irms_c = sqrtf(ic2_sum * inv) * (float)BASE_CURRENT;
-        Irms_average = (Irms_a+Irms_b+Irms_c)*0.3333;
-        ia2_sum = ib2_sum = ic2_sum = 0.0f;
-        rms_n = 0u;
+        Irms_a_SquareSum = 0.0f;
+        Irms_b_SquareSum = 0.0f;
+        Irms_c_SquareSum = 0.0f;
+        Irms_SampleCount = 0u;
     }
     // Reconstruct the phase whose low-side window was shortest for this ADC
     // sample. The selected phase comes from the previous PWM update.
@@ -1429,7 +1526,7 @@ void Current_and_voltage_measurement(void)
     M1_clarke1.As = M1_PhaseCurrent.As * 1.0;
     M1_clarke1.Bs = M1_PhaseCurrent.Bs * 1.0;
 
-    M1_volt1.DcBusVolt = M1_Volt_DCBUS * ADC_PU_SCALE_FACTOR * Volt_ADC_PU_SCALE_FACTOR * VOLT_ADC_BASE /1.6;
+    M1_volt1.DcBusVolt = M1_Volt_DCBUS * ADC_PU_SCALE_FACTOR * Volt_ADC_PU_SCALE_FACTOR * VOLT_ADC_BASE / 1.6;
     M1_real_voltage = M1_volt1.DcBusVolt;
 
 }
@@ -1438,7 +1535,7 @@ void Board_temp(void)
 {
     M1_Temp_Sensor_out_mV = M1_Temp_Board_Raw * ADC_RES2mVOL;
 
-    Temp_board = ((13.582-sqrt((-13.582)*(-13.582)+4*0.00433*(2230.8-M1_Temp_Sensor_out_mV)))/(2*(-0.00433)))+30;
+    Temp_board = ((13.582 - sqrt((-13.582) * (-13.582) + 4 * 0.00433 * (2230.8 - M1_Temp_Sensor_out_mV))) / (2 * (-0.00433))) + 30;
 
     /* 控制板过温警告:主循环≈10ms/次,10 tick≈100ms,降温自动清除 */
     if (Temp_board > FAULT_BOARD_OVERTEMP_C)
@@ -1535,6 +1632,68 @@ static float TemperatureCurrentWeaken_ClampIqReference(float iq_ref)
 }
 
 /*------------------------------------------------------------------------------
+ 20kHz ISR 内调用：估算母线电流，超过 BUS_CURRENT_LIMIT_A 时限制 Iq 给定。
+ 输入 iq_ref：过温削流后的 Iq 给定（pu）
+ 输出：母线电流限制后的 Iq 给定（pu）
+------------------------------------------------------------------------------*/
+static float BusCurrentLimit_ClampIqReference(float iq_ref)
+{
+#if BUS_CURRENT_LIMIT_ENABLE
+    static float idc_filt = 0.0f;
+    static float iq_filt_pu = 0.0f;
+    float idc;
+    float vd_pu = M1_pid_CurrLp_id.Out;
+    float vq_pu = M1_pid_CurrLp_iq.Out;
+    float id_pu = M1_park1.Ds;
+    float iq_pu = M1_park1.Qs;
+    float iq_max_pu;
+    float voltage_scale = M1_real_voltage / BUS_CURRENT_ESTIMATE_VREF;
+
+    if (M1_SVPWM_Updating == 0)          /* 封波：母线电流为 0，滤波和观测值一起清 */
+    {
+        idc_filt = 0.0f;
+        iq_filt_pu = 0.0f;
+        BusCurrent_Estimate_A = 0.0f;
+        return iq_ref;
+    }
+
+    /*
+       母线电流估算：Vdq_pu = 1 对应相电压峰值 Vbus/√3. Idq_pu = 1 对应 BASE_CURRENT(电流 pu 满量程,目前为700A).
+       I_dc = 1.5/√3 × BASE_CURRENT × (Vd_pu × Id_pu + Vq_pu × Iq_pu) = BUS_CURRENT_CALCULATE_COEFFICIENT × (...)
+       Vbus 在 P 与 I_dc 里约掉。后一行按负载修正估算值，一次项随母线电压降低而减小（Vbus/VREF)^2.5。
+    */
+    idc = BUS_CURRENT_CALCULATE_COEFFICIENT * (vd_pu * id_pu + vq_pu * iq_pu);
+    idc = idc * (BUS_CURRENT_ESTIMATE_SCALE
+                 + BUS_CURRENT_ESTIMATE_SLOPE * fabsf(idc)
+                   * voltage_scale * voltage_scale * sqrtf(voltage_scale));
+
+    idc_filt += BUS_CURRENT_LIMIT_FILT_K * (idc - idc_filt);
+    iq_filt_pu += BUS_CURRENT_LIMIT_FILT_K * (iq_pu - iq_filt_pu);
+
+    BusCurrent_Estimate_A = idc_filt;   /* 观测用，供 CAN 发送 */
+
+    if ((idc_filt <= BUS_CURRENT_LIMIT_A) || (idc_filt <= 0.0f) || (iq_filt_pu <= 0.0f))
+    {
+        return iq_ref;
+    }
+
+    iq_max_pu = iq_filt_pu * BUS_CURRENT_LIMIT_A / idc_filt;
+    if (iq_ref > iq_max_pu)
+    {
+        /* 速度环积分反饱和：限流期间 Out 压在 iq_max_pu，退出时不冲 */
+        if (M1_pid_SpdLp.Ui > (iq_max_pu - M1_pid_SpdLp.Up))
+        {
+            M1_pid_SpdLp.Ui = iq_max_pu - M1_pid_SpdLp.Up;
+        }
+
+        return iq_max_pu;
+    }
+#endif
+
+    return iq_ref;
+}
+
+/*------------------------------------------------------------------------------
  MotorRestart_ClearFaults
  清除可恢复软件/硬件 DTC 锁存，并输出驱动 RI 复位脉冲。
  调用路径（主循环 MotorRestart_Sequence_Handle，须存在 DTC）：
@@ -1620,7 +1779,7 @@ static void MotorRestart_Sequence_Handle(void)
         prev_torque_pwm_reset = now_torque_pwm_reset;
     }
     /* --- RE38：GPIO63 关断确认后 re38_throttle_sw_on 下降沿 --- */
-    else if (throttle_type == RE38_VOLT_THROTTLE || throttle_type == RE38_CAN_THROTTLE)
+    else if (throttle_type == RE38_THROTTLE)
     {
         static uint16_t prev_re38_sw_on = 0u;
         uint16_t now_re38_sw_on = re38_throttle_sw_on;

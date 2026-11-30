@@ -39,8 +39,6 @@ Default initalizer for the SPEED_ESTIMATION object.
                                       0, \
                                     }
 
-#define SE_DIFF_MAX_LIMIT  	_IQ(0.80)
-#define SE_DIFF_MIN_LIMIT  	_IQ(0.20)
 /*------------------------------------------------------------------------------
  SPEED_EST Macro Definition
 ------------------------------------------------------------------------------*/
@@ -49,10 +47,13 @@ Default initalizer for the SPEED_ESTIMATION object.
 _iq Temp1;
 
 #define SE_MACRO_027(v)\
-if ((v.EstimatedTheta < SE_DIFF_MAX_LIMIT)&(v.EstimatedTheta > SE_DIFF_MIN_LIMIT))	\
-	Temp1 = _IQmpy(v.K1,(v.EstimatedTheta - v.OldEstimatedTheta));					\
+	Temp1 = v.EstimatedTheta - v.OldEstimatedTheta;									\
+	if (Temp1 < _IQ(-0.5))															\
+		Temp1 = Temp1 + _IQ(1.0);													\
+	else if (Temp1 > _IQ(0.5))														\
+		Temp1 = Temp1 - _IQ(1.0);													\
 /*  Q21 = Q21*(GLOBAL_Q-GLOBAL_Q) */												\
-else Temp1 = _IQtoIQ21(v.EstimatedSpeed);											\
+	Temp1 = _IQmpy(v.K1, Temp1);													\
 																					\
 /* Low-pass filter */																\
 /* Q21 = GLOBAL_Q*Q21 + GLOBAL_Q*Q21 */												\

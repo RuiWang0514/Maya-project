@@ -16,7 +16,8 @@ void TempSend();
 void DataSend();
 void PT100send();
 void DTCSend();
-void PhaseCurrentRMSSend();
+void ResolverRawSend(void);
+void PhaseCurrentRmsSend(void);
 /* ---------- 接收解析（主循环调用） ---------- */
 void CANAControlCmdGet(void);
 void CANAPidMsgGet(void);

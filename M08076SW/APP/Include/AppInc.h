@@ -14,5 +14,6 @@
 #include "Background_task.h"
 #include "can.h"
 #include "pid_gain_schedule.h"   /* 转速分段线性插值 PID 增益调度 */
+#include "field_weaken.h"        /* 有感转速环电压闭环弱磁 */
 
 #endif /* APP_INC_H_ */

@@ -131,7 +131,7 @@ void InitTZGpio(void)
 
     GpioCtrlRegs.GPCPUD.bit.GPIO92 = 0;
     GpioCtrlRegs.GPCQSEL2.bit.GPIO92 = 3;
-    InputXbarRegs.INPUT1SELECT = 92;       // Set TZ1 source to GPIO-pin
+//    InputXbarRegs.INPUT1SELECT = 92;       // Set TZ1 source to GPIO-pin
 
     EDIS;
 }
@@ -193,9 +193,9 @@ void Configure_PWM(void)
     // by Trip Zone before the PWM pins are connected to the gate drivers.
     EALLOW;
 
-    EPwm1Regs.TZSEL.bit.OSHT1 = 1;
-    EPwm2Regs.TZSEL.bit.OSHT1 = 1;
-    EPwm3Regs.TZSEL.bit.OSHT1 = 1;
+//    EPwm1Regs.TZSEL.bit.OSHT1 = 1;
+//    EPwm2Regs.TZSEL.bit.OSHT1 = 1;
+//    EPwm3Regs.TZSEL.bit.OSHT1 = 1;
 
     EPWM_M1_PhaseA_Regs.TZCTL.bit.TZA = TZ_FORCE_LO;
     EPWM_M1_PhaseA_Regs.TZCTL.bit.TZB = TZ_FORCE_LO;

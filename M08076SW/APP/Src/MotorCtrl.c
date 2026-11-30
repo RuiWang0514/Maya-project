@@ -44,6 +44,7 @@ extern uint16_t CAN_control_command;
 extern uint16_t CAN_Enable;
 extern uint16_t CAN_PWM_Enable;
 extern int CAN_iqref;
+extern int CAN_idref;
 extern PIDREG3_027 M1_pid_CurrLp_iq;
 
 #ifdef SMO
@@ -62,7 +63,7 @@ static float RE38_Fault_Start_GetTargetSpeedPu(void)
 {
     float target_rpm;
 
-    if (throttle_type == RE38_VOLT_THROTTLE)
+    if (fault_re38_can_timeout_lost != 0)
     {
         target_rpm = re38_volt_target_rpm;
     }
@@ -84,7 +85,7 @@ void RE38_Fault_Start_Reset(void)
 void RE38_Fault_Start_Update(uint16_t resolver_fault_active,
                              int32_t smo_estimated_speed_rpm)
 {
-    if ((throttle_type != RE38_VOLT_THROTTLE) && (throttle_type != RE38_CAN_THROTTLE))
+    if (throttle_type != RE38_THROTTLE)
     {
         RE38_Fault_Start_Reset();
         return;
@@ -390,11 +391,24 @@ void HostCanThrottle_ApplyInIsr(void)
     {
         M1_Control_Mode = M1_MODE_SPEED;
         M1_SpeedRef = (float)CAN_speed_set / (float)BaseRpm_1;
+        M1_IdRef = (float)CAN_idref / 200.0f;
+        M1_id_RampControl = 1;
+    }
+    else if (CAN_control_command == 6u)
+    {
+        /* 对角度：电角度强制 0，Id 由 CAN Idref 注入，Iq 固定 0 */
+        M1_Control_Mode = M1_MODE_RESOLVER_ALIGN;
+        M1_SpeedRef = 0.0f;
+        M1_IqRef = 0.0f;
+        M1_IdRef = (float)CAN_idref / 200.0f;
+        M1_id_RampControl = 1;
     }
     else if (CAN_control_command == 7u)
     {
         M1_Control_Mode = M1_MODE_SENSORLESS_SPEED;
         M1_SpeedRef = (float)CAN_speed_set / (float)BaseRpm_1;
+        M1_IdRef = (float)CAN_idref / 200.0f;
+        M1_id_RampControl = 1;
     }
 
     /* 故障重启封波：倒计时内忽略 CAN 控制指令 */
@@ -430,7 +444,7 @@ void RE38_Throttle_ApplyInIsr(void)
     {
         M1_Algo_control_start = 1;
         M1_Control_Mode = M1_MODE_SPEED;
-        if (throttle_type == RE38_VOLT_THROTTLE)
+        if (fault_re38_can_timeout_lost != 0)
             rpm = re38_volt_target_rpm;
         else
             rpm = re38_can_target_rpm;
@@ -456,7 +470,7 @@ void MotorISR_Throttle_Apply(void)
         HostCanThrottle_ApplyInIsr();
         return;
     }
-    if (throttle_type == RE38_VOLT_THROTTLE || throttle_type == RE38_CAN_THROTTLE)
+    if (throttle_type == RE38_THROTTLE)
     {
         RE38_Throttle_ApplyInIsr();
         return;

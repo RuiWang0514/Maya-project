@@ -16,6 +16,7 @@ extern float Cla_angle;
 extern float Cla_ResolverElecTheta_pu;
 extern float Cla_ResolverMechTheta_pu;
 extern volatile uint16_t Cla_AD2SB_Fault;
+extern uint16_t Cla_ResolverRaw_pu;
 __interrupt void Cla1Task1();
 __interrupt void Cla1Task2();
 __interrupt void Cla1Task8();

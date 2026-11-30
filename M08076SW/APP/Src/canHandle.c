@@ -28,14 +28,16 @@ tCANMsgObject RxPidCmdMessageA;
 tCANMsgObject RxRE38CanAngleMessageA;
 tCANMsgObject RXCANA_boot;
 tCANMsgObject TXCANA_boot;
-tCANMsgObject TxPhaseCurrentRMSMessageA;
+tCANMsgObject TxPhaseCurrentRmsMessageA;
+tCANMsgObject TxResolverRawMessageA;
 
 unsigned char ucTXMsgDataA[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 unsigned char tempdata[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 unsigned char operatedata[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 unsigned char PT100data[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 unsigned char DTCdata[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-unsigned char PhaseCurrentRMSdata[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+unsigned char PhaseCurrentRmsData[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+unsigned char ResolverRawData[2] = { 0x00, 0x00 };
 unsigned char RXMsgBOOT[8];
 unsigned char TXCANA[8];
 
@@ -48,7 +50,6 @@ volatile uint16_t CANA_ctrl_msg_received = 0;
 volatile uint16_t re38_can_rx_msg_received = 0;
 volatile float re38_can_target_rpm = RE38_THROTTLE_IDLE_RPM;
 static uint16_t re38_can_rx_timeout_cnt = 0;
-static uint16_t re38_can_rx_ever_ok = 0;
 
 tCANMsgObject sTXCANMessageB;
 tCANMsgObject sRXCANMessageB;
@@ -57,9 +58,11 @@ unsigned char ucRXMsgDataB[8];
 extern float RE38_ClampTargetRpm(float rpm);
 
 extern ThrottleType_e throttle_type;
+extern float Irms_a, Irms_b, Irms_c, Irms_average;   /* 安培，Current_and_voltage_measurement 写入 */
 extern PIDREG3_027 M1_pid_CurrLp_iq;
 extern PIDREG3_027 M1_pid_CurrLp_id;
 extern PIDREG3_027 M1_pid_SpdLp;
+extern uint16_t Cla_ResolverRaw_pu;   /* CLA 镜像：旋变 14 位原始计数值 */
 
 void CANBMsgRead(tCANMsgObject *pMsgObject)
 {
@@ -359,11 +362,17 @@ void CANA_Ready()
     TxDTCDataMessageA.pucMsgData = DTCdata;
 
 
-    TxPhaseCurrentRMSMessageA.ui32MsgID = 0x1000F5;
-    TxPhaseCurrentRMSMessageA.ui32MsgIDMask = 0;
-    TxPhaseCurrentRMSMessageA.ui32Flags = MSG_OBJ_TX_INT_ENABLE;
-    TxPhaseCurrentRMSMessageA.ui32MsgLen = sizeof(PhaseCurrentRMSdata);
-    TxPhaseCurrentRMSMessageA.pucMsgData = PhaseCurrentRMSdata;
+    TxPhaseCurrentRmsMessageA.ui32MsgID = 0x1000F5;
+    TxPhaseCurrentRmsMessageA.ui32MsgIDMask = 0;
+    TxPhaseCurrentRmsMessageA.ui32Flags = MSG_OBJ_TX_INT_ENABLE;
+    TxPhaseCurrentRmsMessageA.ui32MsgLen = sizeof(PhaseCurrentRmsData);
+    TxPhaseCurrentRmsMessageA.pucMsgData = PhaseCurrentRmsData;
+
+    TxResolverRawMessageA.ui32MsgID = 0x1000F6;
+    TxResolverRawMessageA.ui32MsgIDMask = 0;
+    TxResolverRawMessageA.ui32Flags = MSG_OBJ_TX_INT_ENABLE;
+    TxResolverRawMessageA.ui32MsgLen = sizeof(ResolverRawData);
+    TxResolverRawMessageA.pucMsgData = ResolverRawData;
 
     //
     // Initialize the message object that will be used for receiving CAN
@@ -492,6 +501,7 @@ void TempSend()
 
 void DataSend()
 {
+    /* Id/Iq 为电流环 Ref/Fdb。有感转速环弱磁开关打开时 Id_ref 为闭环弱磁给定。 */
     int iq_ref = (int)((M1_pid_CurrLp_iq.Ref + 1.0f) * 7000.0f);
     int iq_fdb = (int)((M1_pid_CurrLp_iq.Fdb + 1.0f) * 7000.0f);
     int id_ref = (int)((M1_pid_CurrLp_id.Ref + 1.0f) * 7000.0f);
@@ -509,23 +519,22 @@ void DataSend()
     CANMessageSet(CANA_BASE, 3, &TxCANDataMessageA, MSG_OBJ_TYPE_TX);
 }
 
-extern float Irms_a, Irms_b, Irms_c, Irms_average;   /* 安培，给 CCS / CAN 看 */
-void PhaseCurrentRMSSend()
+void PhaseCurrentRmsSend(void)
 {
-    int rms_a = (int)(Irms_a*10);
-    int rms_b = (int)(Irms_b*10);
-    int rms_c = (int)(Irms_c*10);
-    int rms_average = (int)(Irms_average*10);
-    PhaseCurrentRMSdata[0] = rms_a & 0xff;
-    PhaseCurrentRMSdata[1] = (rms_a & 0xff00) >> 8;
-    PhaseCurrentRMSdata[2] = rms_b & 0xff;
-    PhaseCurrentRMSdata[3] = (rms_b & 0xff00) >> 8;
-    PhaseCurrentRMSdata[4] = rms_c & 0xff;
-    PhaseCurrentRMSdata[5] = (rms_c & 0xff00) >> 8;
-    PhaseCurrentRMSdata[6] = rms_average & 0xff;
-    PhaseCurrentRMSdata[7] = (rms_average & 0xff00) >> 8;
+    int rms_a_x10 = (int)(Irms_a * 10);
+    int rms_b_x10 = (int)(Irms_b * 10);
+    int rms_c_x10 = (int)(Irms_c * 10);
+    int rms_average_x10 = (int)(Irms_average * 10);
+    PhaseCurrentRmsData[0] = rms_a_x10 & 0xff;
+    PhaseCurrentRmsData[1] = (rms_a_x10 & 0xff00) >> 8;
+    PhaseCurrentRmsData[2] = rms_b_x10 & 0xff;
+    PhaseCurrentRmsData[3] = (rms_b_x10 & 0xff00) >> 8;
+    PhaseCurrentRmsData[4] = rms_c_x10 & 0xff;
+    PhaseCurrentRmsData[5] = (rms_c_x10 & 0xff00) >> 8;
+    PhaseCurrentRmsData[6] = rms_average_x10 & 0xff;
+    PhaseCurrentRmsData[7] = (rms_average_x10 & 0xff00) >> 8;
 
-    CANMessageSet(CANA_BASE, 6, &TxPhaseCurrentRMSMessageA, MSG_OBJ_TYPE_TX);
+    CANMessageSet(CANA_BASE, 6, &TxPhaseCurrentRmsMessageA, MSG_OBJ_TYPE_TX);
 }
 
 void PT100send()
@@ -545,22 +554,46 @@ void PT100send()
 extern float analog1;
 extern float analog2;
 extern float analog3;
+extern float M1_fw_Vs_entry_pu;
 
 void DTCSend()
 {
     uint16_t analog = 0;
+    float vs_entry_scaled;
+    uint16_t vs_entry = 0;
+
     analog = analog1 * 10000;
+
+    /* 入口电压模长，分辨率 0.001，小端 uint16。超过 65.535 饱和，避免回绕。 */
+    vs_entry_scaled = M1_fw_Vs_entry_pu * 1000.0f;
+    if (vs_entry_scaled >= 65535.0f)
+    {
+        vs_entry = 65535u;
+    }
+    else if (vs_entry_scaled > 0.0f)
+    {
+        vs_entry = (uint16_t)vs_entry_scaled;
+    }
 
     DTCdata[0] = DTC_code1;
     DTCdata[1] = DTC_code2;
     DTCdata[2] = DTC_code3;
     DTCdata[3] = analog & 0xff;
     DTCdata[4] = (analog & 0xff00) >> 8;
-    DTCdata[5] = 0;
-    DTCdata[6] = 0;
+    DTCdata[5] = (unsigned char)(vs_entry & 0xff);
+    DTCdata[6] = (unsigned char)((vs_entry >> 8) & 0xff);
     DTCdata[7] = 0;
 
     CANMessageSet(CANA_BASE, 10, &TxDTCDataMessageA, MSG_OBJ_TYPE_TX);
+}
+
+/* 旋变原始计数值上报：0~16383，小端 uint16，10ms 一帧 */
+void ResolverRawSend(void)
+{
+    ResolverRawData[0] = (unsigned char)(Cla_ResolverRaw_pu & 0xffu);
+    ResolverRawData[1] = (unsigned char)((Cla_ResolverRaw_pu >> 8) & 0xffu);
+
+    CANMessageSet(CANA_BASE, 7, &TxResolverRawMessageA, MSG_OBJ_TYPE_TX);
 }
 
 uint16_t CAN_speed_set = 0;
@@ -592,9 +625,11 @@ void CANAControlCmdGet(void)
 
     CAN_iqref = RxControlCmdDataA[2];
 
-    CAN_control_command = RxControlCmdDataA[3];
+    CAN_idref = RxControlCmdDataA[3] - 100;
 
-    CAN_PWM_Enable = (RxControlCmdDataA[4] >> 0) & 0x01;
+    CAN_control_command = RxControlCmdDataA[4];
+
+    CAN_PWM_Enable = (RxControlCmdDataA[5] >> 0) & 0x01;
 
     CAN_RampStep = RxControlCmdDataA[6];
 
@@ -608,6 +643,15 @@ void CANAControlCmdGet(void)
     {
         CAN_iqref = 100;
     }
+
+    if (CAN_idref > 100)
+    {
+        CAN_idref = 100;
+    }
+    else if (CAN_idref < -100)
+    {
+        CAN_idref = -100;
+    }
 }
 
 void RE38_CanThrottle_UpdateFromRx(void)
@@ -616,7 +660,7 @@ void RE38_CanThrottle_UpdateFromRx(void)
     float rpm;
     uint32_t cana_status;
 
-    if (throttle_type != RE38_CAN_THROTTLE)
+    if (throttle_type != RE38_THROTTLE)
     {
         return;
     }
@@ -642,18 +686,12 @@ void RE38_CanThrottle_UpdateFromRx(void)
         re38_can_target_rpm = RE38_ClampTargetRpm(rpm);
 
         re38_can_rx_timeout_cnt = 0u;
-        re38_can_rx_ever_ok = 1u;
         fault_re38_can_timeout_warn = 0;
         fault_re38_can_timeout_lost = 0;
         return;
     }
 
-    /* 无新帧：首帧成功前不计时；之后保持上次转速，双级超时置 flag，不停机 */
-    if (re38_can_rx_ever_ok == 0u)
-    {
-        return;
-    }
-
+    /* 无新帧：从上电开始计时，保持上次转速，双级超时置 flag，不停机 */
     if (re38_can_rx_timeout_cnt < 0xFFFF)
     {
         re38_can_rx_timeout_cnt++;

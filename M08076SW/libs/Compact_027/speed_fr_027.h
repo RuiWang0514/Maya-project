@@ -54,11 +54,13 @@ _iq Tmp_fr;
 
 #define SPEED_FR_MACRO_027(v)											\
 /* Differentiator*/													\
-/* Synchronous speed computation   */								\
-   if ((v.ElecTheta < _IQ(0.9))&(v.ElecTheta > _IQ(0.1)))			\
+   Tmp_fr = v.ElecTheta - v.OldElecTheta;							\
+   if (Tmp_fr < _IQ(-0.5))											\
+	   Tmp_fr = Tmp_fr + _IQ(1.0);									\
+   else if (Tmp_fr > _IQ(0.5))										\
+	   Tmp_fr = Tmp_fr - _IQ(1.0);									\
 /* Q21 = Q21*(GLOBAL_Q-GLOBAL_Q)*/									\
-		Tmp_fr = _IQmpy(v.K1,(v.ElecTheta - v.OldElecTheta));		\
-   else Tmp_fr = _IQtoIQ21(v.Speed);								\
+	Tmp_fr = _IQmpy(v.K1, Tmp_fr);									\
 /* Low-pass filter*/												\
 /* Q21 = GLOBAL_Q*Q21 + GLOBAL_Q*Q21*/								\
    	Tmp_fr = _IQmpy(v.K2,_IQtoIQ21(v.Speed))+_IQmpy(v.K3,Tmp_fr);	\

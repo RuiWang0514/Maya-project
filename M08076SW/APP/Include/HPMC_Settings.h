@@ -2,16 +2,15 @@
 #define HPMC_SETTINGS_H
 
 /*------------------------------------------------------------------------------
- 油门输入源（运行时分支；在 HPMC_main_80.c 中修改 throttle_type，三选一）
-   HOST_CAN_THROTTLE  ：上位机 0x10A001（CAN_speed_set、CAN_Enable、CAN_control_command）
-   RE38_VOLT_THROTTLE ：GPIO63 开后怠速；LINEAR_LO~LINEAR_HI 电压线性映射到 IDLE~MAX
-   RE38_CAN_THROTTLE  ：GPIO63 开后；0x18EF0010 第 7、8 字节转速×SCALE 后钳位 IDLE~MAX
+ 油门输入源(在 HPMC_main_80.c 中修改 throttle_type)
+   HOST_CAN_THROTTLE :上位机 (0x10A001)
+   RE38_THROTTLE     :速度开关开启后, 对 CAN 与电压的每拍都进行解析；
+                      速度给定默认走 CAN (0x18EF0010) 通道, CAN 超时故障下切到电压通道, CAN 恢复后回到 CAN 通道
 ------------------------------------------------------------------------------*/
 typedef enum
 {
     HOST_CAN_THROTTLE = 0,
-    RE38_VOLT_THROTTLE = 1,
-    RE38_CAN_THROTTLE = 2
+    RE38_THROTTLE = 1
 } ThrottleType_e;
 
 extern ThrottleType_e throttle_type;
@@ -264,7 +263,6 @@ Current sensors scaling
 ------------------------------------------------------------------------------*/
 /* 电机PT100 & 控制器SiC的过温削减使能 */
 #define TEMPERATURE_CURRENT_WEAKEN_ENABLE          (0)
-
 #define THERMAL_CURRENT_WEAKEN_IQ_MAX_PU           (1.0f)
 
 /* SiC NTC测温：从 START 到 END 温度，允许电流削减从 START_PERCENT 线性降至 END_PERCENT */
@@ -281,5 +279,27 @@ Current sensors scaling
 
 /* 旋变故障切无感：LOT/DOS/LOS 故障触发时从旋变速度模式切到 SMO 无感速度模式，CAN 反馈转速也改用 SMO 观测值；0=关闭 */
 #define RESOLVER_FAULT_TO_SMO_ENABLE  (0)
+
+/*------------------------------------------------------------------------------
+ 电池母线电流限制策略（无母线电流传感器, 用 dq 电压和电流估算母线电流）
+ Idc = 1.5/√3 × BASE_CURRENT × (Vd_pu × Id_pu + Vq_pu × Iq_pu), Vbus 在分子分母约掉。
+ 估算偏低量随负载增大, 按 ESTIMATE_SCALE + ESTIMATE_SLOPE × Idc 修正。
+ 对估算电流进行一阶低通滤波, 超过电池电流限制阈值时, 限制 Iq 给定
+------------------------------------------------------------------------------*/
+#define BUS_CURRENT_LIMIT_ENABLE      (1)        /* 电池母线电流限制功能开关 */
+#define BUS_CURRENT_LIMIT_A           (300.0f)   /* 电池母线限制电流 A */
+#define BUS_CURRENT_LIMIT_FILT_K      (0.00025f) /* 电流估算一阶滤波系数, 20kHz 下约 200ms */
+#define BUS_CURRENT_ESTIMATE_SCALE    (1.05f)    /* 估算修正常数项 */
+#define BUS_CURRENT_ESTIMATE_SLOPE    (0.0036f)  /* 估算修正一次项 1/A, 随负载增大 */
+#define BUS_CURRENT_ESTIMATE_VREF     (400.0f)   /* 一次项的母线电压标定基准 V; 低压下调制度更高, 命令电压高于实际端电压, 修正量按 (Vbus/VREF)^2.5 减小 */
+#define BUS_CURRENT_CALCULATE_COEFFICIENT  (0.8660254f * (float)BASE_CURRENT) /* 电流估算公式化简后的公式系数 = 1.5/√3 × BASE_CURRENT, 随电流 pu 满量程自适应 */
+
+/*------------------------------------------------------------------------------
+ 有感转速环闭环弱磁（电压闭环 Id 给定 + dq 电压矢量限幅）
+   0 = 关（走 CAN Idref 手动给定）
+   1 = 开（仅有感转速环 M1_MODE_SPEED 生效，无感只观测）
+ 上电由 FW_Init() 写入 M1_fw_enable，运行中仍可用 CCS 在线覆盖，重新上电回到此值
+------------------------------------------------------------------------------*/
+#define FIELD_WEAKEN_ENABLE           (1)
 
 #endif
